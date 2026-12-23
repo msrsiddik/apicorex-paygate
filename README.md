@@ -5,7 +5,7 @@ One Go interface over Bangladesh's payment gateways:
 | Package      | Gateway                               | Refunds |
 |--------------|---------------------------------------|---------|
 | `sslcommerz` | SSLCommerz (cards, mobile banking, net banking) | yes |
-| `bkash`      | bKash Tokenized Checkout (v1.2.0-beta) | yes |
+| `bkash`      | bKash Tokenized Checkout v2           | yes |
 | `nagad`      | Nagad online payment (v-0.2.0)        | no (Nagad has no merchant refund API) |
 
 Each gateway package comes with a fake gateway for tests
@@ -59,7 +59,9 @@ if err := res.Check(intent.TranID, intent.Amount); err == nil {
 res, err = p.Query(ctx, paygate.Ref{TranID: …, GatewayRef: …})
 ```
 
-See `example_test.go` for a full HTTP wiring.
+See `example_test.go` for a full HTTP wiring, and
+[docs/verification.md](docs/verification.md) for what each package was
+checked against.
 
 ### Per gateway
 
@@ -67,12 +69,15 @@ See `example_test.go` for a full HTTP wiring.
   `val_id`, else queries by `tran_id`. The IPN posts to `NotifyURL`. Fees come
   back in `Result.Fee`. Refunds start pending: follow them with
   `RefundStatus`.
-- **bKash**: name the payment by `GatewayRef` (the `paymentID`): the callback
-  carries only that. No money moves until *execute*: `Verify` executes on a
-  success callback, and `Query` executes a payment the payer authorised but
-  never came back from. Tokens are cached per client and refreshed before
-  expiry.
-- **Nagad**: `TranID` must be at most 20 letters and digits (`NewTranID`
+- **bKash**: name the payment by `GatewayRef` (the `paymentId`): the callback
+  carries only that. No money moves until *execute*, and a payment takes one
+  execute whatever the result. `Verify` asks bKash first and executes on a
+  success callback; `Query` executes only a payment bKash reports verified
+  (the payer entered the PIN and never came back). Tokens are cached per
+  client and refreshed before expiry; bKash allows two token calls an hour,
+  so keep one `Client` per merchant for the life of the process. `Refunds`
+  lists a payment's refunds.
+- **Nagad**: `TranID` must be 5 to 20 letters and digits (`NewTranID`
   fits). Requests are RSA-sealed and signed. Answers must carry Nagad's
   signature. Keys may be PEM or the bare base64 Nagad hands out. `Query`
   needs `GatewayRef`. `Refund` returns `ErrNotSupported`.
