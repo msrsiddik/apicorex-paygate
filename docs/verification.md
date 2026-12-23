@@ -258,9 +258,11 @@ no public docs, developer portal or open sandbox.
   `card_type: "DBBLMOBILEB-Dbbl Mobile Banking"`, which
   `sslcommerz.MethodOf` reports as `rocket` (tested).
 
-**Decision:** there is no `rocket` package, and none will be built against
-guesses. With SSLCommerz live, payers can already pay by Rocket. A direct
-package would need DBBL onboarding first, and then the real spec from DBBL.
+**Decision (owner, 2026-12-23):** no direct Rocket/DBBL gateway. Rocket is
+taken only through SSLCommerz's hosted page, and the `DBBLMOBILEB` to
+`rocket` mapping in `sslcommerz.MethodOf` stays. There is no `rocket`
+package and no Rocket provider or setting. Revisiting this would need DBBL
+onboarding first, and then the real spec from DBBL.
 
 **Unconfirmed:** Rocket's wallet number format. It is commonly said to be 12
 digits (11 plus a check digit), but no official source confirms this, so
