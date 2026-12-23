@@ -173,6 +173,11 @@ type Result struct {
 	PaidAt time.Time
 	// Message is the gateway's own words, for a log or an office screen.
 	Message string
+	// Review, when set, is the gateway asking the merchant to check this
+	// payment by hand before delivering (SSLCommerz: risk_level 1, "hold the
+	// service and collect customer verification documents"). The money did
+	// move; Status is still paid.
+	Review string
 	// Raw is the gateway's answer, for the record: keep it.
 	Raw json.RawMessage
 }

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/msrsiddik/apicorex-paygate"
 	"github.com/msrsiddik/apicorex-paygate/sslcommerz"
@@ -99,7 +100,7 @@ func TestForgedCallbackIsNotTrusted(t *testing.T) {
 	}
 	// Another payment's genuine val_id, replayed against this one.
 	other := paygate.NewTranID("")
-	c.Start(ctx, checkout(other, 100)) //nolint:errcheck
+	c.Start(ctx, checkout(other, 1000)) //nolint:errcheck
 	cb, _ := gw.Pay(other, "VISA")
 	r, _ = c.Verify(ctx, paygate.Ref{TranID: tran}, cb.Form)
 	if err := r.Check(tran, 5000); !errors.Is(err, paygate.ErrMismatch) {
@@ -131,15 +132,20 @@ func TestStatuses(t *testing.T) {
 	ctx := context.Background()
 	start := func() string {
 		tran := paygate.NewTranID("")
-		if _, err := c.Start(ctx, checkout(tran, 100)); err != nil {
+		if _, err := c.Start(ctx, checkout(tran, 1000)); err != nil {
 			t.Fatal(err)
 		}
 		return tran
 	}
-	// Never attempted: unknown, not failed.
+	// An open session nobody paid on: SSLCommerz says FAILED with no
+	// bank_tran_id. Pending, not failed: the payer may still be paying.
 	tran := start()
-	if r, err := c.Query(ctx, paygate.Ref{TranID: tran}); err != nil || r.Status != paygate.StatusUnknown {
+	if r, err := c.Query(ctx, paygate.Ref{TranID: tran}); err != nil || r.Status != paygate.StatusPending {
 		t.Fatalf("unattempted %+v %v", r, err)
+	}
+	// A tran_id SSLCommerz never saw: unknown.
+	if r, err := c.Query(ctx, paygate.Ref{TranID: "NEVERSTARTED1"}); err != nil || r.Status != paygate.StatusUnknown {
+		t.Fatalf("never started %+v %v", r, err)
 	}
 	tran = start()
 	cb, _ := gw.Cancel(tran)
@@ -168,10 +174,56 @@ func TestStartRefusals(t *testing.T) {
 		t.Fatalf("zero amount: %v", err)
 	}
 	bad, _ := sslcommerz.New(sslcommerz.Config{StoreID: "store1", StorePassword: "wrong", BaseURL: gw.URL})
-	_, err := bad.Start(ctx, checkout(paygate.NewTranID(""), 100))
+	_, err := bad.Start(ctx, checkout(paygate.NewTranID(""), 1000))
 	var ge *paygate.GatewayError
 	if !errors.As(err, &ge) || !strings.Contains(ge.Message, "Credential") {
 		t.Fatalf("bad credentials: %v", err)
+	}
+	// SSLCommerz takes 10.00 to 500000.00 BDT and a tran_id of 30 at most.
+	for _, co := range []paygate.Checkout{checkout(paygate.NewTranID(""), 999), checkout(paygate.NewTranID(""), 50_000_001),
+		checkout(strings.Repeat("A", 31), 1000)} {
+		if _, err := c.Start(ctx, co); !errors.Is(err, paygate.ErrInvalid) {
+			t.Fatalf("%d %q: %v", co.Amount, co.TranID, err)
+		}
+	}
+	if _, err := c.Start(ctx, checkout(paygate.NewTranID(""), 50_000_000)); err != nil {
+		t.Fatalf("500000.00: %v", err)
+	}
+}
+
+func TestBadCredentialsAreAnErrorNotAStatus(t *testing.T) {
+	c, gw := newPair(t)
+	ctx := context.Background()
+	tran := paygate.NewTranID("")
+	c.Start(ctx, checkout(tran, 5000)) //nolint:errcheck
+	cb, _ := gw.Pay(tran, "VISA")
+	bad, _ := sslcommerz.New(sslcommerz.Config{StoreID: "store1", StorePassword: "wrong", BaseURL: gw.URL})
+	var ge *paygate.GatewayError
+	if _, err := bad.Verify(ctx, paygate.Ref{TranID: tran}, cb.Form); !errors.As(err, &ge) || ge.Code != "INVALID_REQUEST" {
+		t.Fatalf("verify with a wrong password: %v", err)
+	}
+	if _, err := bad.Query(ctx, paygate.Ref{TranID: tran}); !errors.As(err, &ge) {
+		t.Fatalf("query with a wrong password: %v", err)
+	}
+}
+
+func TestRiskyPaymentIsPaidButFlagged(t *testing.T) {
+	c, gw := newPair(t)
+	ctx := context.Background()
+	tran := paygate.NewTranID("")
+	c.Start(ctx, checkout(tran, 5000)) //nolint:errcheck
+	cb, _ := gw.Pay(tran, "VISA")
+	r, err := c.Verify(ctx, paygate.Ref{TranID: tran}, cb.Form)
+	if err != nil || r.Status != paygate.StatusPaid || r.Review != "" {
+		t.Fatalf("safe payment: %+v %v", r, err)
+	}
+	tran = paygate.NewTranID("")
+	c.Start(ctx, checkout(tran, 5000)) //nolint:errcheck
+	cb, _ = gw.Pay(tran, "VISA")
+	gw.SetRisky(tran)
+	r, err = c.Verify(ctx, paygate.Ref{TranID: tran}, cb.Form)
+	if err != nil || r.Status != paygate.StatusPaid || r.Review != "Risky" {
+		t.Fatalf("risky payment: %+v %v", r, err)
 	}
 }
 
@@ -197,8 +249,17 @@ func TestRefund(t *testing.T) {
 	if err != nil || done.Status != paygate.StatusPaid {
 		t.Fatalf("refund status %+v %v", done, err)
 	}
-	if bad, _ := c.Refund(ctx, paygate.RefundRequest{Ref: paygate.Ref{GatewayTxn: "nope"}, Amount: 1}); bad.Status != paygate.StatusFailed {
+	if got := gw.Txn(tran).Refunds; got[0].TransID != "RF-1" {
+		t.Fatalf("refund_trans_id = %q", got[0].TransID)
+	}
+	if bad, _ := c.Refund(ctx, paygate.RefundRequest{Ref: paygate.Ref{GatewayTxn: "nope"}, Amount: 1, RefundID: "RF-2"}); bad.Status != paygate.StatusFailed {
 		t.Fatalf("unknown bank_tran_id %+v", bad)
+	}
+	// refund_trans_id is mandatory (SSLCommerz, since 24 Feb 2025), string(30).
+	for _, id := range []string{"", strings.Repeat("R", 31)} {
+		if _, err := c.Refund(ctx, paygate.RefundRequest{Ref: paygate.Ref{GatewayTxn: r.GatewayTxn}, Amount: 1000, RefundID: id}); !errors.Is(err, paygate.ErrInvalid) {
+			t.Fatalf("RefundID %q: %v", id, err)
+		}
 	}
 }
 
@@ -208,5 +269,35 @@ func TestMethodOf(t *testing.T) {
 		if got := sslcommerz.MethodOf(in); got != want {
 			t.Errorf("MethodOf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestTranDateZone(t *testing.T) {
+	gw := sslcommerztest.New(t, "store1", "pass1")
+	ctx := context.Background()
+	for _, tc := range []struct {
+		zone *time.Location
+		want time.Time
+	}{{nil, time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC)}, {time.UTC, time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}} {
+		c, _ := sslcommerz.New(sslcommerz.Config{StoreID: "store1", StorePassword: "pass1", BaseURL: gw.URL, TimeZone: tc.zone})
+		tran := paygate.NewTranID("")
+		c.Start(ctx, checkout(tran, 5000)) //nolint:errcheck
+		cb, _ := gw.Pay(tran, "VISA")
+		r, err := c.Verify(ctx, paygate.Ref{TranID: tran}, cb.Form)
+		if err != nil || !r.PaidAt.Equal(tc.want) {
+			t.Fatalf("zone %v: paid at %v (%v), want %v", tc.zone, r.PaidAt, err, tc.want)
+		}
+	}
+}
+
+func TestFailedAttemptHasNoFee(t *testing.T) {
+	c, gw := newPair(t)
+	ctx := context.Background()
+	tran := paygate.NewTranID("")
+	c.Start(ctx, checkout(tran, 5000)) //nolint:errcheck
+	cb, _ := gw.Fail(tran)
+	r, err := c.Verify(ctx, c.CallbackRef(cb.Form), cb.Form)
+	if err != nil || r.Status != paygate.StatusFailed || r.Fee != 0 {
+		t.Fatalf("failed attempt: %+v %v", r, err)
 	}
 }

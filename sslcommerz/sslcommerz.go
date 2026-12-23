@@ -53,10 +53,23 @@ type Config struct {
 	// FallbackEmail is sent when the checkout has no payer email: the
 	// session API requires one. Default "noreply@example.com".
 	FallbackEmail string
-	// City and Country of the payer, required by the session API.
-	// Defaults: "Dhaka" and "Bangladesh".
-	City, Country string
+	// City, Postcode and Country of the payer, required by the session
+	// API. Defaults: "Dhaka", "1000" and "Bangladesh".
+	City, Postcode, Country string
+	// TimeZone reads tran_date, which carries none. The sandbox writes it in
+	// UTC (seen 2026-12-23); for live the docs say nothing and Asia/Dhaka is
+	// assumed. Default: UTC with Sandbox, Asia/Dhaka otherwise.
+	TimeZone *time.Location
 }
+
+// Limits from SSLCommerz's pages.
+const (
+	// MinAmount and MaxAmount bound total_amount: 10.00 to 500000.00 BDT.
+	MinAmount = 1000
+	MaxAmount = 50_000_000
+	// MaxTranIDLen is tran_id's and refund_trans_id's length, string(30).
+	MaxTranIDLen = 30
+)
 
 // Client is an SSLCommerz store. Safe for concurrent use.
 type Client struct {
@@ -91,6 +104,13 @@ func New(cfg Config) (*Client, error) {
 	def(&c.cfg.ProductProfile, "non-physical-goods")
 	def(&c.cfg.FallbackEmail, "noreply@example.com")
 	def(&c.cfg.City, "Dhaka")
+	def(&c.cfg.Postcode, "1000")
+	if c.cfg.TimeZone == nil {
+		c.cfg.TimeZone = dhaka
+		if cfg.Sandbox && cfg.BaseURL == "" {
+			c.cfg.TimeZone = time.UTC
+		}
+	}
 	def(&c.cfg.Country, "Bangladesh")
 	return c, nil
 }
@@ -107,6 +127,12 @@ var MetadataKeys = []string{"value_a", "value_b", "value_c", "value_d"}
 func (c *Client) Start(ctx context.Context, co paygate.Checkout) (paygate.Started, error) {
 	if err := co.Validate(); err != nil {
 		return paygate.Started{}, err
+	}
+	if co.Amount < MinAmount || co.Amount > MaxAmount {
+		return paygate.Started{}, fmt.Errorf("%w: sslcommerz: amount must be 10.00 to 500000.00 BDT", paygate.ErrInvalid)
+	}
+	if len(co.TranID) > MaxTranIDLen {
+		return paygate.Started{}, fmt.Errorf("%w: sslcommerz: TranID longer than %d characters", paygate.ErrInvalid, MaxTranIDLen)
 	}
 	notify := co.NotifyURL
 	if notify == "" {
@@ -132,6 +158,7 @@ func (c *Client) Start(ctx context.Context, co paygate.Checkout) (paygate.Starte
 	f.Set("cus_phone", or(co.PayerPhone, "N/A"))
 	f.Set("cus_add1", "N/A")
 	f.Set("cus_city", c.cfg.City)
+	f.Set("cus_postcode", c.cfg.Postcode)
 	f.Set("cus_country", c.cfg.Country)
 	for _, k := range MetadataKeys {
 		if v := co.Metadata[k]; v != "" {
@@ -181,6 +208,7 @@ func (c *Client) Verify(ctx context.Context, ref paygate.Ref, cb url.Values) (pa
 
 // validation is the gateway's account of one transaction.
 type validation struct {
+	APIConnect  string `json:"APIConnect"`
 	Status      string `json:"status"`
 	TranID      string `json:"tran_id"`
 	ValID       string `json:"val_id"`
@@ -191,8 +219,22 @@ type validation struct {
 	CardType    string `json:"card_type"`
 	TranDate    string `json:"tran_date"`
 	Error       string `json:"error"`
-	RiskLevel   string `json:"risk_level"`
-	RiskTitle   string `json:"risk_title"`
+	// risk_level is documented as integer(1) but sent as a string in every
+	// example: read either.
+	RiskLevel json.RawMessage `json:"risk_level"`
+	RiskTitle string          `json:"risk_title"`
+}
+
+// risky: risk_level 1, "most risky".
+func (v validation) risky() bool { return strings.Trim(string(v.RiskLevel), `" `) == "1" }
+
+// apiError: APIConnect other than DONE (INVALID_REQUEST, FAILED for bad
+// store credentials, INACTIVE) is a refusal, not a payment state.
+func (c *Client) apiError(apiConnect string, raw []byte) error {
+	if apiConnect == "" || strings.EqualFold(apiConnect, "DONE") {
+		return nil
+	}
+	return &paygate.GatewayError{Gateway: c.Name(), Code: apiConnect, Message: wire.Snippet(raw)}
 }
 
 // Validate asks the validation API about a val_id.
@@ -214,7 +256,10 @@ func (c *Client) Validate(ctx context.Context, valID string) (paygate.Result, er
 	if err := json.Unmarshal(resp.Body, &v); err != nil {
 		return paygate.Result{}, fmt.Errorf("sslcommerz: read validation: %w", err)
 	}
-	return v.result(resp.Body)
+	if err := c.apiError(v.APIConnect, resp.Body); err != nil {
+		return paygate.Result{}, err
+	}
+	return v.result(resp.Body, c.cfg.TimeZone)
 }
 
 // Query asks by tran_id: the reconciler's call, and Verify's without a
@@ -245,6 +290,9 @@ func (c *Client) Query(ctx context.Context, ref paygate.Ref) (paygate.Result, er
 	if err := json.Unmarshal(resp.Body, &env); err != nil {
 		return paygate.Result{}, fmt.Errorf("sslcommerz: read query: %w", err)
 	}
+	if err := c.apiError(env.APIConnect, resp.Body); err != nil {
+		return paygate.Result{}, err
+	}
 	// The sandbox (and some live answers) return the one transaction flat,
 	// with no "element" list.
 	if len(env.Element) == 0 {
@@ -266,7 +314,7 @@ func (c *Client) Query(ctx context.Context, ref paygate.Ref) (paygate.Result, er
 			best = e
 		}
 	}
-	return best.result(resp.Body)
+	return best.result(resp.Body, c.cfg.TimeZone)
 }
 
 func statusOf(s string) paygate.Status {
@@ -275,35 +323,46 @@ func statusOf(s string) paygate.Status {
 		return paygate.StatusPaid
 	case "PENDING":
 		return paygate.StatusPending
-	case "FAILED", "INVALID_TRANSACTION":
+	case "FAILED":
 		return paygate.StatusFailed
 	case "CANCELLED", "EXPIRED":
 		return paygate.StatusCanceled
-	default: // "", UNATTEMPTED
+	default: // "", UNATTEMPTED, NO_TRANSACTION_FOUND, INVALID_TRANSACTION (an unknown val_id)
 		return paygate.StatusUnknown
 	}
 }
 
 var dhaka = time.FixedZone("Asia/Dhaka", 6*3600)
 
-func (v validation) result(raw []byte) (paygate.Result, error) {
+func (v validation) result(raw []byte, zone *time.Location) (paygate.Result, error) {
 	r := paygate.Result{Status: statusOf(v.Status), TranID: v.TranID, Currency: strings.ToUpper(v.Currency),
 		GatewayRef: v.ValID, GatewayTxn: v.BankTranID, Method: MethodOf(v.CardType), Raw: raw,
 		Message: strings.TrimSpace(strings.Join([]string{v.Status, v.Error, v.RiskTitle}, " "))}
+	// The query answers an open session nobody paid on yet as FAILED with
+	// no bank_tran_id (seen on the sandbox, 2026-12-23); a declined attempt
+	// carries the bank's bank_tran_id (the docs' FAILED sample). Not failed:
+	// the payer may still be on the gateway's page.
+	if strings.EqualFold(v.Status, "FAILED") && v.BankTranID == "" && v.ValID == "" {
+		r.Status, r.Message = paygate.StatusPending, "no attempt yet"
+	}
+	if r.Status == paygate.StatusPaid && v.risky() {
+		r.Review = or(v.RiskTitle, "high risk")
+	}
 	if v.Amount != "" {
 		amt, err := paygate.ParseTaka(v.Amount)
 		if err != nil {
 			return paygate.Result{}, fmt.Errorf("sslcommerz: %w", err)
 		}
 		r.Amount = amt
-		if v.StoreAmount != "" {
+		// store_amount is 0.00 on a failed attempt: a fee only when paid.
+		if v.StoreAmount != "" && r.Status == paygate.StatusPaid {
 			if store, err := paygate.ParseTaka(v.StoreAmount); err == nil && store <= amt {
 				r.Fee = amt - store
 			}
 		}
 	}
 	if r.Status == paygate.StatusPaid && v.TranDate != "" {
-		if t, err := time.ParseInLocation("2006-01-02 15:04:05", v.TranDate, dhaka); err == nil {
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", v.TranDate, zone); err == nil {
 			r.PaidAt = t.UTC()
 		}
 	}
@@ -332,19 +391,23 @@ func MethodOf(cardType string) string {
 }
 
 // Refund asks for money back on a paid payment. Ref.GatewayTxn (the
-// bank_tran_id) is required. Status is pending while SSLCommerz processes it;
-// RefundStatus follows it up.
+// bank_tran_id) and RefundID (sent as refund_trans_id, at most 30
+// characters, unique per refund) are required. Status is pending while
+// SSLCommerz processes it; RefundStatus follows it up. SSLCommerz takes
+// refund calls only from IP addresses registered with them.
 func (c *Client) Refund(ctx context.Context, rr paygate.RefundRequest) (paygate.RefundResult, error) {
 	if rr.Ref.GatewayTxn == "" || rr.Amount <= 0 {
 		return paygate.RefundResult{}, fmt.Errorf("%w: sslcommerz: Refund needs Ref.GatewayTxn (bank_tran_id) and an amount", paygate.ErrInvalid)
 	}
+	if rr.RefundID == "" || len(rr.RefundID) > MaxTranIDLen {
+		return paygate.RefundResult{}, fmt.Errorf("%w: sslcommerz: Refund needs a RefundID of at most %d characters", paygate.ErrInvalid, MaxTranIDLen)
+	}
 	q := url.Values{}
 	q.Set("bank_tran_id", rr.Ref.GatewayTxn)
+	q.Set("refund_trans_id", rr.RefundID)
 	q.Set("refund_amount", paygate.Taka(rr.Amount))
 	q.Set("refund_remarks", or(rr.Reason, "Refund"))
-	if rr.RefundID != "" {
-		q.Set("refe_id", rr.RefundID)
-	}
+	q.Set("refe_id", rr.RefundID)
 	q.Set("store_id", c.cfg.StoreID)
 	q.Set("store_passwd", c.cfg.StorePassword)
 	q.Set("v", "1")

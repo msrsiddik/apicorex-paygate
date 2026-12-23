@@ -27,12 +27,13 @@ type Txn struct {
 	CardType                               string
 	SuccessURL, FailURL, CancelURL, IPNURL string
 	Values                                 url.Values // the session request
+	Risky                                  bool       // reported with risk_level 1
 	Refunds                                []Refund
 }
 
 // Refund is one refund the fake took.
 type Refund struct {
-	RefID, Amount, Status string
+	RefID, TransID, Amount, Status string
 }
 
 // Server is the fake.
@@ -99,14 +100,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) session(w http.ResponseWriter, v url.Values) {
 	for _, k := range []string{"total_amount", "currency", "tran_id", "success_url", "fail_url", "cancel_url",
-		"cus_name", "cus_email", "cus_phone", "cus_add1", "cus_city", "cus_country", "shipping_method",
+		"cus_name", "cus_email", "cus_phone", "cus_add1", "cus_city", "cus_postcode", "cus_country", "shipping_method",
 		"product_name", "product_category", "product_profile"} {
 		if v.Get(k) == "" {
 			writeJSON(w, map[string]string{"status": "FAILED", "failedreason": "missing " + k})
 			return
 		}
 	}
-	if _, err := paygate.ParseTaka(v.Get("total_amount")); err != nil {
+	if amt, err := paygate.ParseTaka(v.Get("total_amount")); err != nil || amt < 1000 || amt > 50_000_000 {
 		writeJSON(w, map[string]string{"status": "FAILED", "failedreason": "Invalid amount"})
 		return
 	}
@@ -121,9 +122,14 @@ func (s *Server) session(w http.ResponseWriter, v url.Values) {
 
 func (s *Server) element(t *Txn) map[string]string {
 	amt, _ := paygate.ParseTaka(t.Amount)
+	risk, title := "0", "Safe"
+	if t.Risky {
+		risk, title = "1", "Risky"
+	}
 	return map[string]string{"status": t.Status, "tran_id": t.TranID, "val_id": t.ValID, "amount": t.Amount,
 		"store_amount": paygate.Taka(amt - amt*25/1000), "currency": "BDT", "bank_tran_id": t.BankTranID,
-		"card_type": t.CardType, "tran_date": "2026-12-23 10:00:00", "value_a": t.Values.Get("value_a")}
+		"card_type": t.CardType, "tran_date": "2026-12-23 10:00:00", "value_a": t.Values.Get("value_a"),
+		"risk_level": risk, "risk_title": title, "APIConnect": "DONE"}
 }
 
 func (s *Server) validate(w http.ResponseWriter, v url.Values) {
@@ -143,17 +149,30 @@ func (s *Server) validate(w http.ResponseWriter, v url.Values) {
 
 func (s *Server) query(w http.ResponseWriter, v url.Values) {
 	t := s.txns[v.Get("tran_id")]
-	if t == nil || t.Status == "UNATTEMPTED" {
-		writeJSON(w, map[string]any{"APIConnect": "DONE", "no_of_trans_found": 0, "element": []any{}})
+	switch {
+	case t == nil:
+		// As the sandbox answers: one flat object.
+		writeJSON(w, map[string]any{"APIConnect": "DONE", "status": "NO_TRANSACTION_FOUND", "tran_id": v.Get("tran_id"),
+			"val_id": "", "bank_tran_id": "", "currency": "BDT", "risk_level": "0", "risk_title": "Safe"})
+		return
+	case t.Status == "UNATTEMPTED":
+		// An open session: the sandbox says FAILED, with no bank_tran_id.
+		writeJSON(w, map[string]any{"APIConnect": "DONE", "status": "FAILED", "tran_id": t.TranID, "val_id": "",
+			"amount": t.Amount, "store_amount": "0.00", "currency": "BDT", "bank_tran_id": nil, "card_type": nil,
+			"risk_level": "0", "risk_title": "Safe", "gw_version": 4})
 		return
 	}
 	writeJSON(w, map[string]any{"APIConnect": "DONE", "no_of_trans_found": 1, "element": []any{s.element(t)}})
 }
 
 func (s *Server) refund(w http.ResponseWriter, v url.Values) {
+	if id := v.Get("refund_trans_id"); id == "" || len(id) > 30 {
+		writeJSON(w, map[string]string{"APIConnect": "INVALID_REQUEST", "status": "failed", "errorReason": "refund_trans_id is required"})
+		return
+	}
 	for _, t := range s.txns {
 		if t.BankTranID != "" && t.BankTranID == v.Get("bank_tran_id") {
-			rf := Refund{RefID: s.next("RF"), Amount: v.Get("refund_amount"), Status: "processing"}
+			rf := Refund{RefID: s.next("RF"), TransID: v.Get("refund_trans_id"), Amount: v.Get("refund_amount"), Status: "processing"}
 			t.Refunds = append(t.Refunds, rf)
 			writeJSON(w, map[string]string{"APIConnect": "DONE", "bank_tran_id": t.BankTranID, "trans_id": t.TranID,
 				"refund_ref_id": rf.RefID, "status": "success"})
@@ -203,6 +222,11 @@ func (s *Server) finish(tranID, status, cardType string) (Callback, error) {
 		f.Set("bank_tran_id", t.BankTranID)
 		f.Set("card_type", cardType)
 		ret = t.SuccessURL
+	case "FAILED":
+		// A declined attempt carries the bank's bank_tran_id (the docs'
+		// FAILED sample); an open session does not.
+		t.BankTranID = s.next("BTX")
+		f.Set("bank_tran_id", t.BankTranID)
 	case "CANCELLED":
 		ret = t.CancelURL
 	}
@@ -230,6 +254,15 @@ func (s *Server) SetAmount(tranID, taka string) {
 	defer s.mu.Unlock()
 	if t := s.txns[tranID]; t != nil {
 		t.Amount = taka
+	}
+}
+
+// SetRisky makes the gateway report the checkout with risk_level 1.
+func (s *Server) SetRisky(tranID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.txns[tranID]; t != nil {
+		t.Risky = true
 	}
 }
 
