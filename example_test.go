@@ -41,7 +41,7 @@ func providers() map[string]paygate.Provider {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ng, err := nagad.New(nagad.Config{MerchantID: "683002007104225", MerchantPrivateKey: "…", NagadPublicKey: "…", Sandbox: true})
+	ng, err := nagad.New(nagad.Config{MerchantID: "123456789012345", MerchantPrivateKey: "…", NagadPublicKey: "…", Sandbox: true})
 	if err != nil {
 		log.Fatal(err)
 	}

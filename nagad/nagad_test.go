@@ -17,7 +17,7 @@ import (
 
 func setup(t *testing.T) (*nagad.Client, *nagadtest.Server) {
 	t.Helper()
-	fake := nagadtest.New(t, "683002007104225")
+	fake := nagadtest.New(t, "123456789012345")
 	c, err := nagad.New(nagad.Config{MerchantID: fake.MerchantID, MerchantPrivateKey: fake.MerchantPrivateKey,
 		NagadPublicKey: fake.NagadPublicKey, BaseURL: fake.URL + "/"})
 	if err != nil {
