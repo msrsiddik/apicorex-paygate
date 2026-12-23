@@ -21,13 +21,13 @@ import (
 
 // Txn is one checkout the fake holds.
 type Txn struct {
-	TranID, SessionKey, ValID, BankTranID string
-	Amount                                string // as sent, taka
-	Status                                string // UNATTEMPTED, VALID, FAILED, CANCELLED, PENDING
-	CardType                              string
+	TranID, SessionKey, ValID, BankTranID  string
+	Amount                                 string // as sent, taka
+	Status                                 string // UNATTEMPTED, VALID, FAILED, CANCELLED, PENDING
+	CardType                               string
 	SuccessURL, FailURL, CancelURL, IPNURL string
-	Values                                url.Values // the session request
-	Refunds                               []Refund
+	Values                                 url.Values // the session request
+	Refunds                                []Refund
 }
 
 // Refund is one refund the fake took.
@@ -210,7 +210,9 @@ func (s *Server) finish(tranID, status, cardType string) (Callback, error) {
 }
 
 // Pay plays a payer who paid by cardType (e.g. "BKASH-BKash", "VISA-Dutch Bangla").
-func (s *Server) Pay(tranID, cardType string) (Callback, error) { return s.finish(tranID, "VALID", cardType) }
+func (s *Server) Pay(tranID, cardType string) (Callback, error) {
+	return s.finish(tranID, "VALID", cardType)
+}
 
 // Fail plays a payment the bank declined.
 func (s *Server) Fail(tranID string) (Callback, error) { return s.finish(tranID, "FAILED", "") }
