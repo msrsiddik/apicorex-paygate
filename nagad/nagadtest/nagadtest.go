@@ -62,6 +62,9 @@ type Server struct {
 	MerchantPrivateKey, NagadPublicKey string
 	// BadSignature makes the fake sign its answers with a wrong key.
 	BadSignature bool
+	// RandomKey names the initialize answer's challenge "random", as the
+	// integration guide's example does.
+	RandomKey bool
 
 	merchantPub *rsa.PublicKey
 	nagadPriv   *rsa.PrivateKey
@@ -117,7 +120,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func refuse(w http.ResponseWriter, reason, msg string) {
-	writeJSON(w, http.StatusBadRequest, map[string]string{"reason": reason, "message": msg})
+	// As the sandbox answers: 422, with a devMessage.
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"reason": reason, "message": msg,
+		"devMessage": "Error from RPG::::" + msg})
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +206,11 @@ func (s *Server) initialize(w http.ResponseWriter, r *http.Request, merchantID, 
 	p := &Payment{RefID: fmt.Sprintf("MDK%010d%s", s.seq, orderID[:min(4, len(orderID))]), OrderID: orderID,
 		MerchantID: merchantID, Status: Initiated, challenge: fmt.Sprintf("nc%038d", s.seq)}
 	s.payments[p.RefID] = p
-	writeJSON(w, http.StatusOK, s.sealed(map[string]string{"paymentReferenceId": p.RefID, "challenge": p.challenge,
+	key := "challenge"
+	if s.RandomKey {
+		key = "random"
+	}
+	writeJSON(w, http.StatusOK, s.sealed(map[string]string{"paymentReferenceId": p.RefID, key: p.challenge,
 		"acceptDateTime": time.Now().Format("20060102150405")}))
 }
 
@@ -314,6 +323,13 @@ func (s *Server) Cancel(t testing.TB, ref string) Callback {
 	p := s.get(t, ref)
 	p.Status = Aborted
 	return s.back(p, Aborted, "00_1000_002", "Transaction aborted")
+}
+
+// SetStatus forces the status Nagad reports (OtpSent, Fraud, …).
+func (s *Server) SetStatus(t testing.TB, ref, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.get(t, ref).Status = status
 }
 
 // SetAmount makes Nagad report another amount (a tampered payment).

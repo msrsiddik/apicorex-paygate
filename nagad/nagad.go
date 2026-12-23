@@ -13,7 +13,7 @@
 // no refund API: Refund is paygate.ErrNotSupported (refunds go through
 // Nagad's merchant panel).
 //
-// TranID is Nagad's orderId: at most 20 letters and digits
+// TranID is Nagad's orderId: 5 to 20 letters and digits
 // (paygate.NewTranID fits).
 package nagad
 
@@ -39,10 +39,12 @@ import (
 	"github.com/msrsiddik/apicorex-paygate/internal/wire"
 )
 
-// Base URLs.
+// Base URLs. The sandbox host answered on 2026-12-23 (the older
+// http://sandbox.mynagad.com:10080 one no longer resolves); the live one is
+// from the field, as Nagad publishes no public API pages.
 const (
 	LiveURL    = "https://api.mynagad.com/api/dfs"
-	SandboxURL = "http://sandbox.mynagad.com:10080/remote-payment-gateway-1.0/api/dfs"
+	SandboxURL = "https://sandbox-ssl.mynagad.com/api/dfs"
 )
 
 // APIVersion goes in X-KM-Api-Version.
@@ -225,12 +227,17 @@ func (c *Client) header() http.Header {
 
 // reply is the error fields Nagad answers with.
 type reply struct {
-	Reason  string `json:"reason"`
-	Message string `json:"message"`
+	Reason     string `json:"reason"`
+	Message    string `json:"message"`
+	DevMessage string `json:"devMessage"`
 }
 
 func (c *Client) gatewayErr(r reply, resp wire.Response) error {
-	ge := &paygate.GatewayError{Gateway: c.Name(), Code: r.Reason, Message: r.Message}
+	msg := r.Message
+	if r.DevMessage != "" {
+		msg = strings.TrimSpace(msg + " (" + r.DevMessage + ")")
+	}
+	ge := &paygate.GatewayError{Gateway: c.Name(), Code: r.Reason, Message: msg}
 	if !resp.OK() {
 		ge.HTTPStatus = resp.Status
 	}
@@ -261,7 +268,7 @@ func (c *Client) seal(v any) (data, sig string, err error) {
 	return data, sig, nil
 }
 
-var orderIDRe = regexp.MustCompile(`^[A-Za-z0-9]{1,20}$`)
+var orderIDRe = regexp.MustCompile(`^[A-Za-z0-9]{5,20}$`)
 
 func challenge() string {
 	b := make([]byte, 20)
@@ -276,7 +283,7 @@ func (c *Client) Start(ctx context.Context, co paygate.Checkout) (paygate.Starte
 		return paygate.Started{}, err
 	}
 	if !orderIDRe.MatchString(co.TranID) {
-		return paygate.Started{}, fmt.Errorf("%w: nagad: TranID must be 1–20 letters and digits", paygate.ErrInvalid)
+		return paygate.Started{}, fmt.Errorf("%w: nagad: TranID must be 5–20 letters and digits", paygate.ErrInvalid)
 	}
 	ref, ch, err := c.initialize(ctx, co.TranID)
 	if err != nil {
@@ -300,7 +307,10 @@ func (c *Client) Start(ctx context.Context, co paygate.Checkout) (paygate.Starte
 		Status      string `json:"status"`
 		CallBackURL string `json:"callBackUrl"`
 	}
-	if err := json.Unmarshal(resp.Body, &out); err != nil || !strings.EqualFold(out.Status, "Success") || out.CallBackURL == "" {
+	// The guide documents only callBackUrl; answers seen in the field also
+	// carry status "Success". A missing status is accepted, another one not.
+	if err := json.Unmarshal(resp.Body, &out); err != nil || out.CallBackURL == "" ||
+		(out.Status != "" && !strings.EqualFold(out.Status, "Success")) {
 		return paygate.Started{}, c.gatewayErr(out.reply, resp)
 	}
 	return paygate.Started{RedirectURL: out.CallBackURL, GatewayRef: ref, Raw: resp.Body}, nil
@@ -335,8 +345,13 @@ func (c *Client) initialize(ctx context.Context, orderID string) (ref, ch string
 	var got struct {
 		PaymentReferenceID string `json:"paymentReferenceId"`
 		Challenge          string `json:"challenge"`
+		Random             string `json:"random"` // the guide's example names it so
 	}
-	if err := json.Unmarshal(plain, &got); err != nil || got.PaymentReferenceID == "" || got.Challenge == "" {
+	err = json.Unmarshal(plain, &got)
+	if got.Challenge == "" {
+		got.Challenge = got.Random
+	}
+	if err != nil || got.PaymentReferenceID == "" || got.Challenge == "" {
 		return "", "", &paygate.GatewayError{Gateway: c.Name(), Message: "initialize answer lacks the payment reference"}
 	}
 	return got.PaymentReferenceID, got.Challenge, nil
@@ -395,11 +410,12 @@ func (c *Client) Query(ctx context.Context, ref paygate.Ref) (paygate.Result, er
 		if t, err := time.ParseInLocation("20060102150405", out.IssuerPaymentTime, dhaka); err == nil {
 			r.PaidAt = t.UTC()
 		}
-	case "initiated", "ready", "inprogress", "in_progress", "pending":
+	// The integration guide's (v3.3) statuses, plus spellings seen elsewhere.
+	case "orderinitiated", "initiated", "ready", "inprogress", "in_progress", "otpsent", "otpverified", "pingiven", "pending":
 		r.Status = paygate.StatusPending
-	case "aborted", "cancelled", "canceled", "expired":
+	case "aborted", "cancelled", "canceled", "partialcancelled", "expired":
 		r.Status = paygate.StatusCanceled
-	case "failed", "rejected":
+	case "failed", "unknownfailed", "invalidrequest", "fraud", "rejected":
 		r.Status = paygate.StatusFailed
 	default:
 		r.Status = paygate.StatusUnknown

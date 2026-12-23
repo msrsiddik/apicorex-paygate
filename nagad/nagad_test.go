@@ -145,6 +145,21 @@ func TestStatuses(t *testing.T) {
 			t.Fatalf("status = %s, %v; want %s", r.Status, err, tc.want)
 		}
 	}
+	// The integration guide's status words (v3.3, 5.2.7).
+	st, err := c.Start(ctx, checkout(paygate.NewTranID("EK"), 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for word, want := range map[string]paygate.Status{"OrderInitiated": paygate.StatusPending, "Ready": paygate.StatusPending,
+		"InProgress": paygate.StatusPending, "OtpSent": paygate.StatusPending, "OtpVerified": paygate.StatusPending,
+		"PinGiven": paygate.StatusPending, "Cancelled": paygate.StatusCanceled, "PartialCancelled": paygate.StatusCanceled,
+		"Aborted": paygate.StatusCanceled, "InvalidRequest": paygate.StatusFailed, "Fraud": paygate.StatusFailed,
+		"UnKnownFailed": paygate.StatusFailed, "Failed": paygate.StatusFailed} {
+		fake.SetStatus(t, st.GatewayRef, word)
+		if r, err := c.Query(ctx, paygate.Ref{GatewayRef: st.GatewayRef}); err != nil || r.Status != want {
+			t.Errorf("%s = %s, %v; want %s", word, r.Status, err, want)
+		}
+	}
 	if r, err := c.Query(ctx, paygate.Ref{GatewayRef: "nope"}); err != nil || r.Status != paygate.StatusUnknown {
 		t.Fatalf("unknown = %+v, %v", r, err)
 	}
@@ -193,7 +208,7 @@ func TestUnknownMerchantIsRefused(t *testing.T) {
 	}
 	_, err = c.Start(context.Background(), checkout(paygate.NewTranID("EK"), 1000))
 	var ge *paygate.GatewayError
-	if !errors.As(err, &ge) || ge.Code != "INVALID_MERCHANT" || ge.HTTPStatus != 400 {
+	if !errors.As(err, &ge) || ge.Code != "INVALID_MERCHANT" || ge.HTTPStatus != 422 || !strings.Contains(ge.Message, "RPG") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -201,7 +216,7 @@ func TestUnknownMerchantIsRefused(t *testing.T) {
 func TestStartRefusals(t *testing.T) {
 	ctx := context.Background()
 	c, _ := setup(t)
-	for _, tran := range []string{"has-dash", strings.Repeat("A", 21)} {
+	for _, tran := range []string{"has-dash", strings.Repeat("A", 21), "AB12"} {
 		if _, err := c.Start(ctx, checkout(tran, 1000)); !errors.Is(err, paygate.ErrInvalid) {
 			t.Fatalf("%q: %v", tran, err)
 		}
@@ -214,6 +229,14 @@ func TestStartRefusals(t *testing.T) {
 	var ge *paygate.GatewayError
 	if !errors.As(err, &ge) || ge.Code != "DUPLICATE_ORDER_ID" {
 		t.Fatalf("reused order id: %v", err)
+	}
+}
+
+func TestChallengeNamedRandom(t *testing.T) {
+	c, fake := setup(t)
+	fake.RandomKey = true
+	if _, err := c.Start(context.Background(), checkout(paygate.NewTranID("EK"), 1000)); err != nil {
+		t.Fatalf("initialize answer with \"random\": %v", err)
 	}
 }
 
