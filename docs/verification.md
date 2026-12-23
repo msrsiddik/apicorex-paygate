@@ -230,3 +230,38 @@ lower-confidence than the other two gateways.
   127.0.0.1.
 - A `/` in a payment reference is path-escaped as `%2F`; not tested live.
 - Any full payment.
+
+---
+
+## Rocket (Dutch-Bangla Bank mobile banking): no package, by decision
+
+**Research (2026-12-23):** Rocket has **no public merchant API**. There are
+no public docs, developer portal or open sandbox.
+
+- DBBL's IPG page
+  (https://www.dutchbanglabank.com/electronic-banking/ipg-sevices.html,
+  read through the Wayback Machine) is marketing only. It gives phone
+  numbers and the 16216 helpline; there is no spec and no onboarding form.
+- The direct route is DBBL's e-commerce gateway (formerly Nexus), and Rocket
+  is one of its card types. It needs **bank onboarding**: a merchant
+  agreement, credentials, and a DBBL-supplied Java client. Its interface is
+  known only from merchant code that leaked onto GitHub. It is a SOAP service
+  at `ecom.dutchbanglabank.com/ecomws/dbblecomtxn` with `getransid` and
+  `getresult`, and a redirect to `ecomm2/ClientHandler`. **It has no refund
+  operation.** The hosts resolve but did not answer from here, so they are
+  probably IP-restricted.
+- Several GitHub "rocket" modules call hosts that do not exist
+  (`api.`/`sandbox.dutchbanglabank.com` have no DNS). They are guesses and
+  must not be copied.
+- Merchants take Rocket through aggregators. **SSLCommerz already offers it**
+  on its hosted page ("DBBL Mobile Banking"). The IPN carries
+  `card_type: "DBBLMOBILEB-Dbbl Mobile Banking"`, which
+  `sslcommerz.MethodOf` reports as `rocket` (tested).
+
+**Decision:** there is no `rocket` package, and none will be built against
+guesses. With SSLCommerz live, payers can already pay by Rocket. A direct
+package would need DBBL onboarding first, and then the real spec from DBBL.
+
+**Unconfirmed:** Rocket's wallet number format. It is commonly said to be 12
+digits (11 plus a check digit), but no official source confirms this, so
+nothing validates it.
