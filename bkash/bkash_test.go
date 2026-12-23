@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestPaidThroughCallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.GatewayRef == "" || st.RedirectURL != fake.URL+"/pay?paymentID="+st.GatewayRef {
+	if st.GatewayRef == "" || st.RedirectURL != fake.URL+"/pay?paymentId="+st.GatewayRef {
 		t.Fatalf("started = %+v", st)
 	}
 	p := fake.Payment(t, st.GatewayRef)
@@ -98,8 +99,12 @@ func TestPaidThroughCallback(t *testing.T) {
 	if err != nil || again.Status != paygate.StatusPaid || again.GatewayTxn != r.GatewayTxn {
 		t.Fatalf("second verify = %+v, %v", again, err)
 	}
-	if n := fake.Count("/token/grant"); n != 1 {
+	if n := fake.Count("/auth/grant-token"); n != 1 {
 		t.Fatalf("token granted %d times, want 1", n)
+	}
+	// bKash's samples send the bare id_token.
+	if a := fake.LastAuth(); a == "" || strings.HasPrefix(a, "Bearer ") {
+		t.Fatalf("Authorization = %q", a)
 	}
 }
 
@@ -121,6 +126,15 @@ func TestForgedSuccessCallbackIsNotPaid(t *testing.T) {
 	}
 	if !errors.Is(r.Check(r.TranID, 50000), paygate.ErrNotPaid) {
 		t.Fatal("check passed an unpaid result")
+	}
+	// The forged URL must not spend the payment's one execute: the real
+	// payer still finishes.
+	if fake.Payment(t, st.GatewayRef).ExecuteTried {
+		t.Fatal("forged callback executed the payment")
+	}
+	q = callback(t, fake.Authorize(t, st.GatewayRef))
+	if r, err := c.Verify(ctx, c.CallbackRef(q), q); err != nil || r.Status != paygate.StatusPaid {
+		t.Fatalf("real payer after a forged callback: %+v, %v", r, err)
 	}
 }
 
@@ -164,6 +178,11 @@ func TestQueryExecutesAnAbandonedPayment(t *testing.T) {
 	r, err := c.Query(ctx, ref)
 	if err != nil || r.Status != paygate.StatusPending {
 		t.Fatalf("before the payer: %+v, %v", r, err)
+	}
+	// The payer is still on bKash's page: the reconciler must not execute,
+	// or the payment is dead when they finish.
+	if fake.Payment(t, st.GatewayRef).ExecuteTried {
+		t.Fatal("query executed an unverified payment")
 	}
 	fake.Authorize(t, st.GatewayRef) // payer closes the tab after the PIN
 	r, err = c.Query(ctx, ref)
@@ -209,21 +228,31 @@ func TestTokenRefreshAndRetry(t *testing.T) {
 	if _, err := c.Start(ctx, checkout(paygate.NewTranID("EK"), 1000)); err != nil {
 		t.Fatal(err)
 	}
-	if g, r := fake.Count("/token/grant"), fake.Count("/token/refresh"); g != 1 || r != 1 {
+	if g, r := fake.Count("/auth/grant-token"), fake.Count("/auth/refresh-token"); g != 1 || r != 1 {
 		t.Fatalf("grant %d refresh %d", g, r)
 	}
-	fake.ExpireTokens() // bKash drops the token early: 401, renew, retry once
+	// bKash drops the token right after a renewal: the 401 is answered as an
+	// error, not with another token call (two an hour, or a one-hour block).
+	fake.ExpireTokens()
+	_, err := c.Start(ctx, checkout(paygate.NewTranID("EK"), 1000))
+	var ge *paygate.GatewayError
+	if !errors.As(err, &ge) || ge.HTTPStatus != 401 {
+		t.Fatalf("401 inside the cooldown: %v", err)
+	}
+	if r := fake.Count("/auth/refresh-token"); r != 1 {
+		t.Fatalf("refresh %d inside the cooldown", r)
+	}
+	clk.add(11 * time.Minute) // later: 401, renew, retry once
 	if _, err := c.Start(ctx, checkout(paygate.NewTranID("EK"), 1000)); err != nil {
 		t.Fatal(err)
 	}
-	if r := fake.Count("/token/refresh"); r != 2 {
+	if r := fake.Count("/auth/refresh-token"); r != 2 {
 		t.Fatalf("refresh %d", r)
 	}
 
 	bad, _ := bkash.New(bkash.Config{AppKey: "key", AppSecret: "wrong", Username: "user", Password: "pass", BaseURL: fake.URL})
-	_, err := bad.Start(ctx, checkout(paygate.NewTranID("EK"), 1000))
-	var ge *paygate.GatewayError
-	if !errors.As(err, &ge) || ge.Gateway != "bkash" {
+	_, err = bad.Start(ctx, checkout(paygate.NewTranID("EK"), 1000))
+	if !errors.As(err, &ge) || ge.Gateway != "bkash" || ge.Code != "9999" {
 		t.Fatalf("bad credentials: %v", err)
 	}
 }
@@ -235,6 +264,11 @@ func TestStartRefusals(t *testing.T) {
 	co.ReturnURL = ""
 	if _, err := c.Start(ctx, co); !errors.Is(err, paygate.ErrInvalid) {
 		t.Fatalf("no return URL: %v", err)
+	}
+	co = checkout(paygate.NewTranID("EK"), 1000)
+	co.PayerPhone = "a<b"
+	if _, err := c.Start(ctx, co); !errors.Is(err, paygate.ErrInvalid) {
+		t.Fatalf("payer reference with <: %v", err)
 	}
 }
 
@@ -257,14 +291,29 @@ func TestRefund(t *testing.T) {
 		t.Fatalf("fake refunds = %+v", got)
 	}
 	over, err := c.Refund(ctx, paygate.RefundRequest{Ref: ref, Amount: 60001})
-	if err != nil || over.Status != paygate.StatusFailed {
+	if err != nil || over.Status != paygate.StatusFailed || !strings.HasPrefix(over.Message, "2072") {
 		t.Fatalf("over-refund = %+v, %v", over, err)
 	}
-	s, err := c.RefundStatus(ctx, ref)
-	if err != nil || s.Status != paygate.StatusPaid || s.GatewayRefundID != rr.GatewayRefundID {
-		t.Fatalf("status = %+v, %v", s, err)
+	rr2, err := c.Refund(ctx, paygate.RefundRequest{Ref: ref, Amount: 10000, RefundID: "RF2"})
+	if err != nil || rr2.Status != paygate.StatusPaid {
+		t.Fatalf("second refund = %+v, %v", rr2, err)
+	}
+	list, err := c.Refunds(ctx, ref)
+	if err != nil || len(list) != 2 || list[0].GatewayRefundID != rr.GatewayRefundID ||
+		list[1].Amount != 10000 || list[0].Status != paygate.StatusPaid {
+		t.Fatalf("refunds = %+v, %v", list, err)
 	}
 	if _, err := c.Refund(ctx, paygate.RefundRequest{Ref: paygate.Ref{GatewayRef: "x"}, Amount: 1}); !errors.Is(err, paygate.ErrInvalid) {
 		t.Fatalf("no trxID: %v", err)
+	}
+}
+
+func TestParseTimeKeepsMilliseconds(t *testing.T) {
+	a, b := bkash.ParseTime("2026-09-20T14:47:02:555 GMT+0600"), bkash.ParseTime("2026-09-20T14:47:02:000")
+	if want := time.Date(2026, 9, 20, 8, 47, 2, 555e6, time.UTC); !a.Equal(want) {
+		t.Fatalf("a = %v", a)
+	}
+	if !b.Before(a) || !bkash.ParseTime("junk").IsZero() {
+		t.Fatalf("b = %v", b)
 	}
 }
